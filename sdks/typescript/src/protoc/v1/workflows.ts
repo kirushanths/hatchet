@@ -166,6 +166,39 @@ export function runStatusToJSON(object: RunStatus): string {
   }
 }
 
+export enum IdempotencyMethod {
+  TTL = 0,
+  STATUS = 1,
+  UNRECOGNIZED = -1,
+}
+
+export function idempotencyMethodFromJSON(object: any): IdempotencyMethod {
+  switch (object) {
+    case 0:
+    case 'TTL':
+      return IdempotencyMethod.TTL;
+    case 1:
+    case 'STATUS':
+      return IdempotencyMethod.STATUS;
+    case -1:
+    case 'UNRECOGNIZED':
+    default:
+      return IdempotencyMethod.UNRECOGNIZED;
+  }
+}
+
+export function idempotencyMethodToJSON(object: IdempotencyMethod): string {
+  switch (object) {
+    case IdempotencyMethod.TTL:
+      return 'TTL';
+    case IdempotencyMethod.STATUS:
+      return 'STATUS';
+    case IdempotencyMethod.UNRECOGNIZED:
+    default:
+      return 'UNRECOGNIZED';
+  }
+}
+
 export enum ConcurrencyLimitStrategy {
   CANCEL_IN_PROGRESS = 0,
   /** DROP_NEWEST - deprecated */
@@ -214,39 +247,6 @@ export function concurrencyLimitStrategyToJSON(object: ConcurrencyLimitStrategy)
     case ConcurrencyLimitStrategy.CANCEL_NEWEST:
       return 'CANCEL_NEWEST';
     case ConcurrencyLimitStrategy.UNRECOGNIZED:
-    default:
-      return 'UNRECOGNIZED';
-  }
-}
-
-export enum IdempotencyMethod {
-  TTL = 0,
-  STATUS = 1,
-  UNRECOGNIZED = -1,
-}
-
-export function idempotencyMethodFromJSON(object: any): IdempotencyMethod {
-  switch (object) {
-    case 0:
-    case 'TTL':
-      return IdempotencyMethod.TTL;
-    case 1:
-    case 'STATUS':
-      return IdempotencyMethod.STATUS;
-    case -1:
-    case 'UNRECOGNIZED':
-    default:
-      return IdempotencyMethod.UNRECOGNIZED;
-  }
-}
-
-export function idempotencyMethodToJSON(object: IdempotencyMethod): string {
-  switch (object) {
-    case IdempotencyMethod.TTL:
-      return 'TTL';
-    case IdempotencyMethod.STATUS:
-      return 'STATUS';
-    case IdempotencyMethod.UNRECOGNIZED:
     default:
       return 'UNRECOGNIZED';
   }
