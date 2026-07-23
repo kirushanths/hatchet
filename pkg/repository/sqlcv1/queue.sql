@@ -549,6 +549,84 @@ FROM ready_items
 ON CONFLICT (task_id, task_inserted_at, retry_count) DO NOTHING
 RETURNING id, tenant_id, task_id, task_inserted_at, retry_count;
 
+-- name: RequeueFailedAssignments :many
+-- Re-inserts queue items for tasks that were unqueued for assignment but did not
+-- get a task runtime (UpdateTasksToAssigned returned no row for them). Without
+-- this, the task is dropped permanently: its queue item is already deleted and no
+-- runtime exists, so no timeout, reassignment, or release path can ever fire and
+-- any concurrency slots the task holds stay filled forever.
+-- Tasks that already have a live (non-evicted) runtime are excluded: for those the
+-- failed assignment was a correctly-refused duplicate, and requeueing them would
+-- re-run a task that is already assigned.
+WITH input AS (
+    SELECT
+        UNNEST(@tenantIds::uuid[]) AS tenant_id,
+        UNNEST(@queues::text[]) AS queue,
+        UNNEST(@taskIds::bigint[]) AS task_id,
+        UNNEST(@taskInsertedAts::timestamptz[]) AS task_inserted_at,
+        UNNEST(@externalIds::uuid[]) AS external_id,
+        UNNEST(@actionIds::text[]) AS action_id,
+        UNNEST(@stepIds::uuid[]) AS step_id,
+        UNNEST(@workflowIds::uuid[]) AS workflow_id,
+        UNNEST(@workflowRunIds::uuid[]) AS workflow_run_id,
+        UNNEST(@scheduleTimeoutAts::timestamp[]) AS schedule_timeout_at,
+        NULLIF(UNNEST(@stepTimeouts::text[]), '') AS step_timeout,
+        UNNEST(@priorities::integer[]) AS priority,
+        UNNEST(@stickies::v1_sticky_strategy[]) AS sticky,
+        NULLIF(UNNEST(@desiredWorkerIds::uuid[]), '00000000-0000-0000-0000-000000000000'::uuid) AS desired_worker_id,
+        UNNEST(@retryCounts::integer[]) AS retry_count,
+        UNNEST(@desiredWorkerLabels::jsonb[]) AS desired_worker_label
+), to_requeue AS (
+    SELECT i.*
+    FROM input i
+    WHERE NOT EXISTS (
+        SELECT 1
+        FROM v1_task_runtime rt
+        WHERE rt.task_id = i.task_id
+            AND rt.task_inserted_at = i.task_inserted_at
+            AND rt.retry_count = i.retry_count
+            AND rt.evicted_at IS NULL
+    )
+)
+INSERT INTO v1_queue_item (
+    tenant_id,
+    queue,
+    task_id,
+    task_inserted_at,
+    external_id,
+    action_id,
+    step_id,
+    workflow_id,
+    workflow_run_id,
+    schedule_timeout_at,
+    step_timeout,
+    priority,
+    sticky,
+    desired_worker_id,
+    retry_count,
+    desired_worker_label
+)
+SELECT
+    tenant_id,
+    queue,
+    task_id,
+    task_inserted_at,
+    external_id,
+    action_id,
+    step_id,
+    workflow_id,
+    workflow_run_id,
+    schedule_timeout_at,
+    step_timeout,
+    priority,
+    sticky,
+    desired_worker_id,
+    retry_count,
+    desired_worker_label
+FROM to_requeue
+ON CONFLICT (task_id, task_inserted_at, retry_count) DO NOTHING
+RETURNING task_id, task_inserted_at, retry_count;
+
 -- name: CleanupV1QueueItem :execresult
 WITH locked_qis as (
     SELECT qi.task_id, qi.task_inserted_at, qi.retry_count

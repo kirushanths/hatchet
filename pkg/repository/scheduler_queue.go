@@ -301,6 +301,12 @@ func (d *sharedRepository) markQueueItemsProcessed(ctx context.Context, tenantId
 	taskInsertedAts := make([]pgtype.Timestamptz, 0, len(r.Assigned))
 	workerIds := make([]uuid.UUID, 0, len(r.Assigned))
 
+	// task ids whose queue items were deleted by this batch's BulkQueueItems call.
+	// Only these are requeue candidates if their assignment fails: a queue item
+	// that was already gone before this batch (cancellation, timeout) means the
+	// task is no longer meant to run.
+	attemptedTaskIds := make(map[int64]struct{}, len(r.Assigned))
+
 	var minTaskInsertedAt pgtype.Timestamptz
 
 	// if there are any idsToUnqueue that are not in the queuedItems, this means they were
@@ -310,6 +316,7 @@ func (d *sharedRepository) markQueueItemsProcessed(ctx context.Context, tenantId
 			taskIds = append(taskIds, assignedItem.QueueItem.TaskID)
 			taskInsertedAts = append(taskInsertedAts, assignedItem.QueueItem.TaskInsertedAt)
 			workerIds = append(workerIds, assignedItem.WorkerId)
+			attemptedTaskIds[assignedItem.QueueItem.TaskID] = struct{}{}
 
 			if assignedItem.QueueItem.TaskInsertedAt.Valid && (!minTaskInsertedAt.Valid || assignedItem.QueueItem.TaskInsertedAt.Time.Before(minTaskInsertedAt.Time)) {
 				minTaskInsertedAt = assignedItem.QueueItem.TaskInsertedAt
@@ -372,6 +379,38 @@ func (d *sharedRepository) markQueueItemsProcessed(ctx context.Context, tenantId
 		failed = append(failed, assignedItem)
 	}
 
+	// Requeue tasks that were unqueued for assignment but did not get a runtime:
+	// their queue items are already deleted, so without re-inserting them the
+	// tasks would be dropped permanently while still holding their concurrency
+	// slots (no runtime means no timeout, reassignment, or release path can ever
+	// fire). Tasks with a live runtime are excluded inside the query, since those
+	// failures are correctly-refused duplicate assignments.
+	toRequeue := make([]*AssignedItem, 0, len(failed))
+
+	for _, assignedItem := range failed {
+		if _, ok := attemptedTaskIds[assignedItem.QueueItem.TaskID]; ok {
+			toRequeue = append(toRequeue, assignedItem)
+		}
+	}
+
+	if len(toRequeue) > 0 {
+		requeuedTasks, err := d.requeueFailedAssignments(ctx, tx, toRequeue)
+
+		if err != nil {
+			return nil, nil, err
+		}
+
+		d.l.Warn().Int(
+			"failed", len(toRequeue),
+		).Int(
+			"requeued", len(requeuedTasks),
+		).Str(
+			"tenant_id", tenantId.String(),
+		).Msg(
+			"requeued tasks that were unqueued for assignment but did not get a task runtime",
+		)
+	}
+
 	sinceStart := time.Since(start)
 
 	telemetry.WithAttributes(span,
@@ -413,6 +452,62 @@ func (d *sharedRepository) markQueueItemsProcessed(ctx context.Context, tenantId
 	}
 
 	return succeeded, failed, nil
+}
+
+// requeueFailedAssignments re-inserts queue items for tasks whose queue items were
+// deleted for assignment but which did not get a task runtime. Tasks with a live
+// (non-evicted) runtime are excluded inside the query.
+func (d *sharedRepository) requeueFailedAssignments(ctx context.Context, tx sqlcv1.DBTX, items []*AssignedItem) ([]*sqlcv1.RequeueFailedAssignmentsRow, error) {
+	ctx, span := telemetry.NewSpan(ctx, "requeue-failed-assignments")
+	defer span.End()
+
+	params := sqlcv1.RequeueFailedAssignmentsParams{
+		Tenantids:           make([]uuid.UUID, 0, len(items)),
+		Queues:              make([]string, 0, len(items)),
+		Taskids:             make([]int64, 0, len(items)),
+		Taskinsertedats:     make([]pgtype.Timestamptz, 0, len(items)),
+		Externalids:         make([]uuid.UUID, 0, len(items)),
+		Actionids:           make([]string, 0, len(items)),
+		Stepids:             make([]uuid.UUID, 0, len(items)),
+		Workflowids:         make([]uuid.UUID, 0, len(items)),
+		Workflowrunids:      make([]uuid.UUID, 0, len(items)),
+		Scheduletimeoutats:  make([]pgtype.Timestamp, 0, len(items)),
+		Steptimeouts:        make([]string, 0, len(items)),
+		Priorities:          make([]int32, 0, len(items)),
+		Stickies:            make([]sqlcv1.V1StickyStrategy, 0, len(items)),
+		Desiredworkerids:    make([]uuid.UUID, 0, len(items)),
+		Retrycounts:         make([]int32, 0, len(items)),
+		Desiredworkerlabels: make([][]byte, 0, len(items)),
+	}
+
+	for _, item := range items {
+		qi := item.QueueItem
+
+		desiredWorkerId := uuid.Nil
+
+		if qi.DesiredWorkerID != nil {
+			desiredWorkerId = *qi.DesiredWorkerID
+		}
+
+		params.Tenantids = append(params.Tenantids, qi.TenantID)
+		params.Queues = append(params.Queues, qi.Queue)
+		params.Taskids = append(params.Taskids, qi.TaskID)
+		params.Taskinsertedats = append(params.Taskinsertedats, qi.TaskInsertedAt)
+		params.Externalids = append(params.Externalids, qi.ExternalID)
+		params.Actionids = append(params.Actionids, qi.ActionID)
+		params.Stepids = append(params.Stepids, qi.StepID)
+		params.Workflowids = append(params.Workflowids, qi.WorkflowID)
+		params.Workflowrunids = append(params.Workflowrunids, qi.WorkflowRunID)
+		params.Scheduletimeoutats = append(params.Scheduletimeoutats, qi.ScheduleTimeoutAt)
+		params.Steptimeouts = append(params.Steptimeouts, qi.StepTimeout.String)
+		params.Priorities = append(params.Priorities, qi.Priority)
+		params.Stickies = append(params.Stickies, qi.Sticky)
+		params.Desiredworkerids = append(params.Desiredworkerids, desiredWorkerId)
+		params.Retrycounts = append(params.Retrycounts, qi.RetryCount)
+		params.Desiredworkerlabels = append(params.Desiredworkerlabels, qi.DesiredWorkerLabel)
+	}
+
+	return d.queries.RequeueFailedAssignments(ctx, tx, params)
 }
 
 func (d *queueRepository) GetTaskRateLimits(ctx context.Context, tx *OptimisticTx, queueItems []*sqlcv1.V1QueueItem) (map[int64]map[string]int32, error) {

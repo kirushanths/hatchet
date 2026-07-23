@@ -857,6 +857,147 @@ func (q *Queries) ReactivateInactiveQueuesWithItems(ctx context.Context, db DBTX
 	return db.Exec(ctx, reactivateInactiveQueuesWithItems)
 }
 
+const requeueFailedAssignments = `-- name: RequeueFailedAssignments :many
+WITH input AS (
+    SELECT
+        UNNEST($1::uuid[]) AS tenant_id,
+        UNNEST($2::text[]) AS queue,
+        UNNEST($3::bigint[]) AS task_id,
+        UNNEST($4::timestamptz[]) AS task_inserted_at,
+        UNNEST($5::uuid[]) AS external_id,
+        UNNEST($6::text[]) AS action_id,
+        UNNEST($7::uuid[]) AS step_id,
+        UNNEST($8::uuid[]) AS workflow_id,
+        UNNEST($9::uuid[]) AS workflow_run_id,
+        UNNEST($10::timestamp[]) AS schedule_timeout_at,
+        NULLIF(UNNEST($11::text[]), '') AS step_timeout,
+        UNNEST($12::integer[]) AS priority,
+        UNNEST($13::v1_sticky_strategy[]) AS sticky,
+        NULLIF(UNNEST($14::uuid[]), '00000000-0000-0000-0000-000000000000'::uuid) AS desired_worker_id,
+        UNNEST($15::integer[]) AS retry_count,
+        UNNEST($16::jsonb[]) AS desired_worker_label
+), to_requeue AS (
+    SELECT i.tenant_id, i.queue, i.task_id, i.task_inserted_at, i.external_id, i.action_id, i.step_id, i.workflow_id, i.workflow_run_id, i.schedule_timeout_at, i.step_timeout, i.priority, i.sticky, i.desired_worker_id, i.retry_count, i.desired_worker_label
+    FROM input i
+    WHERE NOT EXISTS (
+        SELECT 1
+        FROM v1_task_runtime rt
+        WHERE rt.task_id = i.task_id
+            AND rt.task_inserted_at = i.task_inserted_at
+            AND rt.retry_count = i.retry_count
+            AND rt.evicted_at IS NULL
+    )
+)
+INSERT INTO v1_queue_item (
+    tenant_id,
+    queue,
+    task_id,
+    task_inserted_at,
+    external_id,
+    action_id,
+    step_id,
+    workflow_id,
+    workflow_run_id,
+    schedule_timeout_at,
+    step_timeout,
+    priority,
+    sticky,
+    desired_worker_id,
+    retry_count,
+    desired_worker_label
+)
+SELECT
+    tenant_id,
+    queue,
+    task_id,
+    task_inserted_at,
+    external_id,
+    action_id,
+    step_id,
+    workflow_id,
+    workflow_run_id,
+    schedule_timeout_at,
+    step_timeout,
+    priority,
+    sticky,
+    desired_worker_id,
+    retry_count,
+    desired_worker_label
+FROM to_requeue
+ON CONFLICT (task_id, task_inserted_at, retry_count) DO NOTHING
+RETURNING task_id, task_inserted_at, retry_count
+`
+
+type RequeueFailedAssignmentsParams struct {
+	Tenantids           []uuid.UUID          `json:"tenantids"`
+	Queues              []string             `json:"queues"`
+	Taskids             []int64              `json:"taskids"`
+	Taskinsertedats     []pgtype.Timestamptz `json:"taskinsertedats"`
+	Externalids         []uuid.UUID          `json:"externalids"`
+	Actionids           []string             `json:"actionids"`
+	Stepids             []uuid.UUID          `json:"stepids"`
+	Workflowids         []uuid.UUID          `json:"workflowids"`
+	Workflowrunids      []uuid.UUID          `json:"workflowrunids"`
+	Scheduletimeoutats  []pgtype.Timestamp   `json:"scheduletimeoutats"`
+	Steptimeouts        []string             `json:"steptimeouts"`
+	Priorities          []int32              `json:"priorities"`
+	Stickies            []V1StickyStrategy   `json:"stickies"`
+	Desiredworkerids    []uuid.UUID          `json:"desiredworkerids"`
+	Retrycounts         []int32              `json:"retrycounts"`
+	Desiredworkerlabels [][]byte             `json:"desiredworkerlabels"`
+}
+
+type RequeueFailedAssignmentsRow struct {
+	TaskID         int64              `json:"task_id"`
+	TaskInsertedAt pgtype.Timestamptz `json:"task_inserted_at"`
+	RetryCount     int32              `json:"retry_count"`
+}
+
+// Re-inserts queue items for tasks that were unqueued for assignment but did not
+// get a task runtime (UpdateTasksToAssigned returned no row for them). Without
+// this, the task is dropped permanently: its queue item is already deleted and no
+// runtime exists, so no timeout, reassignment, or release path can ever fire and
+// any concurrency slots the task holds stay filled forever.
+// Tasks that already have a live (non-evicted) runtime are excluded: for those the
+// failed assignment was a correctly-refused duplicate, and requeueing them would
+// re-run a task that is already assigned.
+func (q *Queries) RequeueFailedAssignments(ctx context.Context, db DBTX, arg RequeueFailedAssignmentsParams) ([]*RequeueFailedAssignmentsRow, error) {
+	rows, err := db.Query(ctx, requeueFailedAssignments,
+		arg.Tenantids,
+		arg.Queues,
+		arg.Taskids,
+		arg.Taskinsertedats,
+		arg.Externalids,
+		arg.Actionids,
+		arg.Stepids,
+		arg.Workflowids,
+		arg.Workflowrunids,
+		arg.Scheduletimeoutats,
+		arg.Steptimeouts,
+		arg.Priorities,
+		arg.Stickies,
+		arg.Desiredworkerids,
+		arg.Retrycounts,
+		arg.Desiredworkerlabels,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []*RequeueFailedAssignmentsRow
+	for rows.Next() {
+		var i RequeueFailedAssignmentsRow
+		if err := rows.Scan(&i.TaskID, &i.TaskInsertedAt, &i.RetryCount); err != nil {
+			return nil, err
+		}
+		items = append(items, &i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const requeueRateLimitedQueueItems = `-- name: RequeueRateLimitedQueueItems :many
 WITH ready_items AS (
     SELECT
