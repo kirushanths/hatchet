@@ -118,6 +118,10 @@ type createDAGOpts struct {
 	// (required) a parallel list of step readable ids for each task
 	TaskStepReadableIds []string
 
+	// (required) the number of tasks that are unconditionally created for this DAG.
+	// Excludes ON_FAILURE steps, which only spawn a task when another step fails.
+	TotalTasks int
+
 	// (required) the workflow id for this DAG
 	WorkflowId uuid.UUID
 
@@ -871,6 +875,11 @@ func (r *sharedRepository) triggerWorkflows(
 	stepsToExternalIds := make([]map[uuid.UUID]uuid.UUID, len(tuples))
 	dagToTaskIds := make(map[uuid.UUID][]uuid.UUID)
 	dagToTaskReadableIds := make(map[uuid.UUID][]string)
+	// dagToTotalTasks counts only unconditionally-created steps: ON_FAILURE steps
+	// spawn a task only when another step fails, so counting them in total_tasks
+	// prevents the OLAP DAG status rollup from ever reaching a terminal status
+	// when they never spawn (e.g. a run cancelled before completion).
+	dagToTotalTasks := make(map[uuid.UUID]int)
 
 	// generate UUIDs for each step
 	for i, tuple := range tuples {
@@ -904,6 +913,10 @@ func (r *sharedRepository) triggerWorkflows(
 				stepsToExternalIds[i][step.ID] = externalId
 				dagToTaskIds[tuple.externalId] = append(dagToTaskIds[tuple.externalId], externalId)
 				dagToTaskReadableIds[tuple.externalId] = append(dagToTaskReadableIds[tuple.externalId], step.ReadableId.String)
+
+				if step.JobKind != sqlcv1.JobKindONFAILURE {
+					dagToTotalTasks[tuple.externalId]++
+				}
 			}
 		}
 	}
@@ -1324,6 +1337,7 @@ func (r *sharedRepository) triggerWorkflows(
 				Input:                tuple.input,
 				TaskIds:              dagToTaskIds[tuple.externalId],
 				TaskStepReadableIds:  dagToTaskReadableIds[tuple.externalId],
+				TotalTasks:           dagToTotalTasks[tuple.externalId],
 				WorkflowId:           tuple.workflowId,
 				WorkflowVersionId:    tuple.workflowVersionId,
 				WorkflowName:         tuple.workflowName,
@@ -1664,7 +1678,7 @@ func (r *sharedRepository) createDAGs(ctx context.Context, tx sqlcv1.DBTX, tenan
 			Input:                input,
 			AdditionalMetadata:   additionalMeta,
 			ParentTaskExternalID: opt.ParentTaskExternalID,
-			TotalTasks:           len(opt.TaskIds),
+			TotalTasks:           opt.TotalTasks,
 			TaskExternalIDs:      opt.TaskIds,
 			TaskStepReadableIDs:  opt.TaskStepReadableIds,
 		})

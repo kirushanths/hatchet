@@ -1225,7 +1225,7 @@ WITH inputs AS (
         dtc.inserted_at,
         CASE
             WHEN dtc.queued_count = dtc.task_count THEN 'QUEUED'
-            WHEN dtc.task_count != dtc.total_tasks THEN 'RUNNING'
+            WHEN dtc.task_count < dtc.total_tasks THEN 'RUNNING'
             WHEN dtc.running_count > 0 OR dtc.queued_count > 0 THEN 'RUNNING'
             WHEN dtc.evicted_count = dtc.task_count AND dtc.task_count = dtc.total_tasks THEN 'EVICTED'
             WHEN dtc.failed_count > 0 THEN 'FAILED'

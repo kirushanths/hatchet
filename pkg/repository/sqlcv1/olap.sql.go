@@ -3552,8 +3552,10 @@ WITH tenants AS (
         CASE
             -- If we only have queued events, we should keep the status as is
             WHEN dtc.queued_count = dtc.task_count THEN dtc.readable_status
-            -- If the task count is not equal to the total tasks, we should set the status to running
-            WHEN dtc.task_count != dtc.total_tasks THEN 'RUNNING'
+            -- If fewer tasks exist than the expected total, task creation is still in progress.
+            -- Strictly less-than: conditionally-created tasks (ON_FAILURE) are excluded from
+            -- total_tasks, so task_count can exceed total_tasks when they spawn.
+            WHEN dtc.task_count < dtc.total_tasks THEN 'RUNNING'
             -- If we have any running or queued tasks, we should set the status to running
             WHEN dtc.running_count > 0 OR dtc.queued_count > 0 THEN 'RUNNING'
             -- If all tasks are evicted, mark DAG as evicted
@@ -3796,8 +3798,10 @@ WITH inputs AS (
         CASE
             -- If we only have queued events, we should keep the status as is
             WHEN dtc.queued_count = dtc.task_count THEN dtc.readable_status
-            -- If the task count is not equal to the total tasks, we should set the status to running
-            WHEN dtc.task_count != dtc.total_tasks THEN 'RUNNING'
+            -- If fewer tasks exist than the expected total, task creation is still in progress.
+            -- Strictly less-than: conditionally-created tasks (ON_FAILURE) are excluded from
+            -- total_tasks, so task_count can exceed total_tasks when they spawn.
+            WHEN dtc.task_count < dtc.total_tasks THEN 'RUNNING'
             -- If we have any running or queued tasks, we should set the status to running
             WHEN dtc.running_count > 0 OR dtc.queued_count > 0 THEN 'RUNNING'
             -- If all tasks are evicted, mark DAG as evicted
